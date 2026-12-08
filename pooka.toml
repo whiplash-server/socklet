@@ -1,0 +1,13 @@
+name = "socklet"
+version = "1.0.0"
+description = "TCP and TLS sockets for Pooka clients and servers, with verified TLS, STARTTLS and ALPN"
+licences = ["Apache-2.0"]
+repository = { type = "github", user = "whiplash-server", repo = "socklet" }
+links = [
+  { title = "Issues", href = "https://github.com/whiplash-server/socklet/issues" },
+  { title = "Compiler", href = "https://github.com/pooka-lang/pooka" },
+]
+
+[dependencies]
+pooka_stdlib = ">= 0.5.0 and < 1.0.0"
+pooka_otp = ">= 1.3.0 and < 2.0.0"

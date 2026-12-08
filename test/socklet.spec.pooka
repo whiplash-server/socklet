@@ -1,0 +1,200 @@
+// SPDX-License-Identifier: Apache-2.0
+
+module socklet_test
+
+import pooka/bit_array
+import pooka/otp
+import pooka/string
+import socklet.{CaFile, System}
+
+// A server that answers each connection with `answer` of what it read.
+_serve(listener: socklet.Listener, answer: fn(BitArray) -> BitArray) -> Nil {
+  otp.spawn(fn() {
+    match socklet.accept(listener, 5000) {
+      Ok(client) -> {
+        match socklet.receive(client, 5000) {
+          Ok(bytes) -> {
+            let _ = socklet.send(client, answer(bytes))
+            Nil
+          }
+          Error(_) -> Nil
+        }
+        socklet.close(client)
+      }
+      Error(_) -> Nil
+    }
+  })
+  Nil
+}
+
+test "plain connections carry bytes both ways" {
+  let assert Ok(listener) = socklet.listen("127.0.0.1", 0)
+  let assert Ok(port) = socklet.listener_port(listener)
+  _serve(listener, fn(bytes) { bit_array.append(bytes, <<"!":utf8>>) })
+  let assert Ok(socket) = socklet.connect("127.0.0.1", port, 2000)
+  let assert Ok(Nil) = socklet.send(socket, <<"hi":utf8>>)
+  assert socklet.receive_exactly(socket, 3, 2000) == Ok(<<"hi!":utf8>>)
+  // The server closed its end.
+  assert socklet.receive(socket, 2000) == Error("closed")
+  socklet.close(socket)
+  socklet.close_listener(listener)
+}
+
+test "names resolve and ends report their addresses" {
+  let assert Ok(listener) = socklet.listen("127.0.0.1", 0)
+  let assert Ok(port) = socklet.listener_port(listener)
+  _serve(listener, fn(bytes) { bytes })
+  let assert Ok(socket) = socklet.connect("localhost", port, 2000)
+  let assert Ok(local) = socklet.local_port(socket)
+  assert local > 0
+  let assert Ok(peer) = socklet.peer(socket)
+  assert string.starts_with(peer, "127.0.0.1:")
+  assert socklet.protocol(socket) == None
+  socklet.close(socket)
+  socklet.close_listener(listener)
+}
+
+test "reads time out and refused connections say so" {
+  let assert Ok(listener) = socklet.listen("127.0.0.1", 0)
+  let assert Ok(port) = socklet.listener_port(listener)
+  let assert Ok(socket) = socklet.connect("127.0.0.1", port, 2000)
+  assert socklet.receive(socket, 50) == Error("timeout")
+  assert socklet.receive_exactly(socket, 0, 50) == Ok(<<>>)
+  socklet.close(socket)
+  socklet.close_listener(listener)
+  assert socklet.connect("127.0.0.1", port, 2000) == Error("econnrefused")
+  assert socklet.listen("not an address", 0) == Error("invalid address")
+}
+
+test "a half-closed connection still receives the reply" {
+  let assert Ok(listener) = socklet.listen("127.0.0.1", 0)
+  let assert Ok(port) = socklet.listener_port(listener)
+  otp.spawn(fn() {
+    let assert Ok(client) = socklet.accept(listener, 5000)
+    let assert Ok(bytes) = socklet.receive_exactly(client, 4, 5000)
+    // The client has finished sending.
+    let assert Error("closed") = socklet.receive(client, 5000)
+    let _ = socklet.send(client, bytes)
+    socklet.close(client)
+  })
+  let assert Ok(socket) = socklet.connect("127.0.0.1", port, 2000)
+  let assert Ok(Nil) = socklet.send(socket, <<"ping":utf8>>)
+  let assert Ok(Nil) = socklet.finish_sending(socket)
+  assert socklet.receive_exactly(socket, 4, 2000) == Ok(<<"ping":utf8>>)
+  socklet.close(socket)
+  socklet.close_listener(listener)
+}
+
+test "a socket can be given to another process" {
+  let assert Ok(listener) = socklet.listen("127.0.0.1", 0)
+  let assert Ok(port) = socklet.listener_port(listener)
+  _serve(listener, fn(bytes) { bytes })
+  let assert Ok(socket) = socklet.connect("127.0.0.1", port, 2000)
+  let done: otp.Subject(Result(BitArray, String)) = otp.new_subject()
+  let worker = otp.spawn(fn() {
+    // Give the owner a moment to hand the socket over.
+    otp.sleep(100)
+    let _ = socklet.send(socket, <<"mine":utf8>>)
+    otp.send(done, socklet.receive_exactly(socket, 4, 2000))
+  })
+  let assert Ok(Nil) = socklet.give(socket, worker)
+  assert otp.receive(done, 3000) == Some(Ok(<<"mine":utf8>>))
+  socklet.close_listener(listener)
+}
+
+test "TLS connections verify the server and agree on a protocol" {
+  let assert Ok(listener) = socklet.listen_tls(
+    "127.0.0.1",
+    0,
+    "test/fixtures/server.pem",
+    "test/fixtures/server.key",
+    ["h2", "http/1.1"]
+  )
+  let assert Ok(port) = socklet.listener_port(listener)
+  _serve(listener, fn(bytes) { bit_array.append(<<"secure ":utf8>>, bytes) })
+  let assert Ok(socket) = socklet.connect_tls(
+    "localhost",
+    port,
+    5000,
+    CaFile("test/fixtures/ca.pem"),
+    ["http/1.1"]
+  )
+  assert socklet.protocol(socket) == Some("http/1.1")
+  let assert Ok(Nil) = socklet.send(socket, <<"hello":utf8>>)
+  assert socklet.receive_exactly(socket, 12, 5000) == Ok(
+    <<"secure hello":utf8>>
+  )
+  socklet.close(socket)
+  socklet.close_listener(listener)
+}
+
+test "TLS refuses servers it cannot trust" {
+  let assert Ok(listener) = socklet.listen_tls(
+    "127.0.0.1",
+    0,
+    "test/fixtures/server.pem",
+    "test/fixtures/server.key",
+    []
+  )
+  let assert Ok(port) = socklet.listener_port(listener)
+  otp.spawn(fn() {
+    let _ = socklet.accept(listener, 5000)
+    let _ = socklet.accept(listener, 5000)
+    Nil
+  })
+  // Not signed by a system CA.
+  let assert Error(_) = socklet.connect_tls(
+    "localhost",
+    port,
+    5000,
+    System(),
+    []
+  )
+  // The right CA, the wrong name.
+  let assert Error(_) = socklet.connect_tls(
+    "127.0.0.2",
+    port,
+    5000,
+    CaFile("test/fixtures/ca.pem"),
+    []
+  )
+  assert socklet.connect_tls(
+    "localhost",
+    port,
+    5000,
+    CaFile("test/fixtures/missing.pem"),
+    []
+  ) == Error("the CA file is missing")
+  socklet.close_listener(listener)
+}
+
+test "a plain connection upgrades to TLS" {
+  let assert Ok(listener) = socklet.listen("127.0.0.1", 0)
+  let assert Ok(port) = socklet.listener_port(listener)
+  let assert Ok(tls) = socklet.listen_tls(
+    "127.0.0.1",
+    0,
+    "test/fixtures/server.pem",
+    "test/fixtures/server.key",
+    []
+  )
+  let assert Ok(tls_port) = socklet.listener_port(tls)
+  _serve(tls, fn(bytes) { bytes })
+  // Pretend the plain server said "go ahead" by connecting straight to TLS.
+  let assert Ok(plain) = socklet.connect("127.0.0.1", tls_port, 2000)
+  let assert Ok(secure) = socklet.upgrade(
+    plain,
+    "localhost",
+    5000,
+    CaFile("test/fixtures/ca.pem")
+  )
+  let assert Ok(Nil) = socklet.send(secure, <<"up":utf8>>)
+  assert socklet.receive_exactly(secure, 2, 5000) == Ok(<<"up":utf8>>)
+  assert socklet.upgrade(secure, "localhost", 5000, System()) == Error(
+    "already secure"
+  )
+  socklet.close(secure)
+  socklet.close_listener(listener)
+  socklet.close_listener(tls)
+  let _ = port
+}

@@ -1,0 +1,239 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//// Socklet opens TCP connections, with or without TLS, for clients and
+//// servers written in Pooka: database drivers, mail senders, servers of
+//// your own protocols.
+////
+//// Sockets are passive. Bytes wait until you `receive` them, so a slow
+//// reader holds the sender back instead of filling memory. A socket
+//// belongs to the process that opened or accepted it; `give` hands it to
+//// another, and it closes when its owner ends.
+////
+//// ```pooka
+//// module main
+////
+//// import pooka/otp
+//// import socklet
+////
+//// main() {
+////   // An echo server on a port the system picks.
+////   let assert Ok(listener) = socklet.listen("127.0.0.1", 0)
+////   let assert Ok(port) = socklet.listener_port(listener)
+////   otp.spawn(fn() {
+////     let assert Ok(client) = socklet.accept(listener, 5000)
+////     let assert Ok(bytes) = socklet.receive(client, 5000)
+////     let _ = socklet.send(client, bytes)
+////     socklet.close(client)
+////   })
+////
+////   let assert Ok(connection) = socklet.connect("127.0.0.1", port, 5000)
+////   let assert Ok(Nil) = socklet.send(connection, <<"hello":utf8>>)
+////   assert socklet.receive_exactly(connection, 5, 5000) == Ok(<<"hello":utf8>>)
+////   socklet.close(connection)
+////   socklet.close_listener(listener)
+//// }
+//// ```
+////
+//// TLS always verifies the server: its certificate must chain to the
+//// system's trusted certificates, or to a PEM bundle you name with
+//// `CaFile`, and must be for the host you asked for. Use `connect_tls`
+//// for protocols that start with TLS, and `upgrade` for those that start
+//// in plain text and switch, such as PostgreSQL and SMTP.
+////
+//// Errors are short words: `closed` when the other side has gone,
+//// `timeout`, `econnrefused`, and for TLS the alert, such as `unknown_ca`.
+
+module socklet
+
+/// A connected socket.
+class Socket {}
+
+/// A socket waiting for connections.
+class Listener {}
+
+/// Whom to trust for TLS: the system's certificates, or the ones in a PEM
+/// file.
+class Trust {}
+
+/// The operating system's trusted certificates.
+class System is Trust {}
+
+/// The certificates in a PEM file, such as a private CA.
+class CaFile(path: String) is Trust
+
+external _Native from erlang "socklet_ffi" {
+  connect(host: String, port: Int, timeout: Int) -> Result(Socket, String)
+
+  connect_tls(
+    host: String,
+    port: Int,
+    timeout: Int,
+    trust: Option(String),
+    protocols: List(String)
+  ) -> Result(Socket, String)
+
+  upgrade(
+    socket: Socket,
+    host: String,
+    timeout: Int,
+    trust: Option(String),
+    protocols: List(String)
+  ) -> Result(Socket, String)
+
+  listen(address: String, port: Int) -> Result(Listener, String)
+
+  listen_tls(
+    address: String,
+    port: Int,
+    certificate: String,
+    key: String,
+    protocols: List(String)
+  ) -> Result(Listener, String)
+
+  accept(listener: Listener, timeout: Int) -> Result(Socket, String)
+
+  send(socket: Socket, bytes: BitArray) -> Result(Nil, String)
+
+  recv(socket: Socket, length: Int, timeout: Int) -> Result(BitArray, String)
+
+  close(socket: Socket) -> Nil
+
+  close_listener(listener: Listener) -> Nil
+
+  shutdown_write(socket: Socket) -> Result(Nil, String)
+
+  local_port(socket: Socket) -> Result(Int, String)
+
+  listener_port(listener: Listener) -> Result(Int, String)
+
+  peer(socket: Socket) -> Result(String, String)
+
+  transfer(socket: Socket, owner: Pid) -> Result(Nil, String)
+
+  negotiated(socket: Socket) -> Option(String)
+}
+
+/// Connect to `host` (a name or an IP address) on `port`, waiting up to
+/// `timeout` milliseconds.
+connect(host: String, port: Int, timeout: Int) -> Result(Socket, String) {
+  _Native.connect(host, port, timeout)
+}
+
+/// Connect with TLS. `protocols` are the ALPN names to offer, such as
+/// `["h2", "http/1.1"]`, or none.
+connect_tls(
+  host: String,
+  port: Int,
+  timeout: Int,
+  trust: Trust,
+  protocols: List(String)
+) -> Result(Socket, String) {
+  _Native.connect_tls(host, port, timeout, _trust(trust), protocols)
+}
+
+/// Start TLS on a connected plain socket, checking the server as
+/// `connect_tls` does. Use the returned socket from then on.
+upgrade(
+  socket: Socket,
+  host: String,
+  timeout: Int,
+  trust: Trust
+) -> Result(Socket, String) {
+  _Native.upgrade(socket, host, timeout, _trust(trust), [])
+}
+
+/// Listen on `address` (`127.0.0.1`, `0.0.0.0`, `::`) and `port`, or a
+/// port the system picks when `port` is 0.
+listen(address: String, port: Int) -> Result(Listener, String) {
+  _Native.listen(address, port)
+}
+
+/// Listen with TLS, using the PEM certificate chain and key in these
+/// files. `protocols` are the ALPN names to accept, in order of preference.
+listen_tls(
+  address: String,
+  port: Int,
+  certificate: String,
+  key: String,
+  protocols: List(String)
+) -> Result(Listener, String) {
+  _Native.listen_tls(address, port, certificate, key, protocols)
+}
+
+/// Wait up to `timeout` milliseconds for the next connection. With TLS,
+/// a client that fails the handshake is an error, `handshake`, and the
+/// listener carries on.
+accept(listener: Listener, timeout: Int) -> Result(Socket, String) {
+  _Native.accept(listener, timeout)
+}
+
+/// Send bytes. It waits while the other side catches up.
+send(socket: Socket, bytes: BitArray) -> Result(Nil, String) {
+  _Native.send(socket, bytes)
+}
+
+/// Whatever bytes have arrived, waiting up to `timeout` milliseconds for
+/// at least one.
+receive(socket: Socket, timeout: Int) -> Result(BitArray, String) {
+  _Native.recv(socket, 0, timeout)
+}
+
+/// Exactly `count` bytes, waiting up to `timeout` milliseconds for all of
+/// them. For protocols with length-prefixed messages.
+receive_exactly(socket: Socket, count: Int, timeout: Int) -> Result(
+  BitArray,
+  String
+) {
+  match count <= 0 {
+    True -> Ok(<<>>)
+    False -> _Native.recv(socket, count, timeout)
+  }
+}
+
+/// Close the socket.
+close(socket: Socket) -> Nil {
+  _Native.close(socket)
+}
+
+/// Stop listening.
+close_listener(listener: Listener) -> Nil {
+  _Native.close_listener(listener)
+}
+
+/// Say you will send nothing more, while still receiving the reply.
+finish_sending(socket: Socket) -> Result(Nil, String) {
+  _Native.shutdown_write(socket)
+}
+
+/// The port this end of a connection uses.
+local_port(socket: Socket) -> Result(Int, String) {
+  _Native.local_port(socket)
+}
+
+/// The port a listener listens on, useful after listening on port 0.
+listener_port(listener: Listener) -> Result(Int, String) {
+  _Native.listener_port(listener)
+}
+
+/// The other end's address and port, as `203.0.113.7:51234`.
+peer(socket: Socket) -> Result(String, String) {
+  _Native.peer(socket)
+}
+
+/// Hand the socket to another process, which owns it from then on. Only
+/// the owner may do this.
+give(socket: Socket, owner: Pid) -> Result(Nil, String) {
+  _Native.transfer(socket, owner)
+}
+
+/// The ALPN protocol TLS agreed on, if any.
+protocol(socket: Socket) -> Option(String) {
+  _Native.negotiated(socket)
+}
+
+_trust(trust: Trust) -> Option(String) {
+  match trust {
+    CaFile(path) -> Some(path)
+    _ -> None
+  }
+}
